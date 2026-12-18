@@ -11,9 +11,11 @@
     Contractors are identified independently of their licenses, using EmployeeType
     or an explicit UPN list. Their existing Exchange Plan 1 / Office 365 E1 policy
     is retained. Shared mailboxes are audited even if sign-in is disabled.
+    Room and equipment mailboxes require Microsoft Teams Rooms Pro with the
+    Microsoft Teams service plan enabled. This is an internal policy requirement.
     No licenses, mailbox settings, or directory objects are changed.
 .NOTES
-    Version: 5.0
+    Version: 5.1
     Review findings before making any license changes. This is an internal policy
     audit, not a complete Microsoft licensing or Purview retention assessment.
 .EXAMPLE
@@ -41,9 +43,10 @@ $e5Skus = @('SPE_E5', 'Microsoft_365_E5_(no_Teams)', 'O365_w/o_Teams_Bundle_M5')
 $e3Skus = @('SPE_E3', 'Microsoft_365_E3_(no_Teams)', 'O365_w/o Teams Bundle_M3')
 $vmSku = 'TVM_Premium_Add_on'
 $vmPlan = 'TVM_PREMIUM_1'
+$roomsProSkus = @('Microsoft_Teams_Rooms_Pro', 'Microsoft_Teams_Rooms_Pro_without_Audio_Conferencing')
 $contractorSkus = @('EXCHANGESTANDARD', 'STANDARDPACK')
 $ignoredSkus = @('VISIOCLIENT', 'PROJECTPROFESSIONAL', 'FLOW_FREE', 'STREAM', 'POWERAPPS_VIRAL',
-    'POWER_BI_STANDARD', 'Microsoft_Teams_Rooms_Pro', 'Microsoft_Intune_Advanced_Analytics',
+    'POWER_BI_STANDARD', 'Microsoft_Intune_Advanced_Analytics',
     'CCIBOTS_PRIVPREV_VIRAL', 'FLOW_PER_USER', 'POWERAPPS_DEV')
 # Ignored means outside the compliance policy; it does NOT mean free of charge.
 $skuMap = @{
@@ -72,6 +75,9 @@ $skuMap = @{
     POWERAPPS_VIRAL = 'Microsoft Power Apps Plan 2 Trial'
     POWER_BI_STANDARD = 'Microsoft Fabric (Free)'
     Microsoft_Teams_Rooms_Pro = 'Microsoft Teams Rooms Pro'
+    Microsoft_Teams_Rooms_Pro_without_Audio_Conferencing = 'Microsoft Teams Rooms Pro (without Audio Conferencing)'
+    Microsoft_Teams_Rooms_Basic = 'Microsoft Teams Rooms Basic'
+    Microsoft_Teams_Rooms_Basic_without_Audio_Conferencing = 'Microsoft Teams Rooms Basic (without Audio Conferencing)'
     Microsoft_Intune_Advanced_Analytics = 'Microsoft Intune Advanced Analytics'
     CCIBOTS_PRIVPREV_VIRAL = 'Microsoft Copilot Studio Viral Trial'
     FLOW_PER_USER = 'Power Automate per user plan'
@@ -253,7 +259,26 @@ function Test-LicenseCompliance {
             if ($parts.Count -gt 0) { $warnings += 'Disabled account retains licenses. Verify offboarding and retention requirements.'; $review = $true }
         }
         'Resource Mailbox' {
-            if ($parts.Count -gt 0) { $warnings += 'Resource mailbox has licenses; verify room/equipment requirements.'; $review = $true }
+            $roomsPro = @($parts | Where-Object { $_ -in $roomsProSkus })
+            if ($roomsPro.Count -eq 0) {
+                if (@($parts | Where-Object { $_ -like 'UNKNOWN-SKU:*' }).Count -gt 0) {
+                    $warnings += 'Cannot confirm Teams Rooms Pro assignment because a SKU could not be resolved.'
+                    $review = $true
+                } else {
+                    $issues += 'Missing Microsoft Teams Rooms Pro license.'
+                }
+            } else {
+                $roomsPlans = @($roomsPro | ForEach-Object { $LicenseData.EnabledPlans[$_] })
+                if ('TEAMS1' -notin $roomsPlans) {
+                    $issues += 'Microsoft Teams service plan is disabled or unavailable within Teams Rooms Pro.'
+                }
+                if ($roomsPro.Count -gt 1) { $issues += 'Multiple Teams Rooms Pro base licenses assigned.' }
+            }
+            $extra = @($relevant | Where-Object { $_ -notin $roomsProSkus })
+            if ($extra.Count -gt 0) {
+                $warnings += "Additional resource mailbox licenses: $($extra -join ', '). Verify business and retention requirements."
+                $review = $true
+            }
         }
         'Guest' {
             if ($parts.Count -gt 0) { $warnings += 'Licensed guest; verify approved business requirement.'; $review = $true }
@@ -272,7 +297,7 @@ function Test-LicenseCompliance {
 $graphConnected = $false
 $exchangeConnected = $false
 try {
-    Write-Host '=== Microsoft 365 License Compliance Audit v5.0 ===' -ForegroundColor Cyan
+    Write-Host '=== Microsoft 365 License Compliance Audit v5.1 ===' -ForegroundColor Cyan
     Connect-MgGraph -Scopes 'User.Read.All','Directory.Read.All' -NoWelcome -ErrorAction Stop | Out-Null
     $graphConnected = $true
     Connect-ExchangeOnline -ShowBanner:$false -ErrorAction Stop | Out-Null
@@ -292,7 +317,7 @@ try {
     }
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
     $counter = 0
-    $matchedShared = @{}
+    $matchedResourceMailboxes = @{}
     foreach ($user in $allUsers) {
         $counter++
         $upn = [string]$user.UserPrincipalName
@@ -301,9 +326,9 @@ try {
         if ($mailboxById.ContainsKey([string]$user.Id)) { $mailbox = $mailboxById[[string]$user.Id] }
         elseif ($mailboxByUpn.ContainsKey($upn)) { $mailbox = $mailboxByUpn[$upn] }
         $recipientType = if ($null -ne $mailbox) { [string]$mailbox.RecipientTypeDetails } else { '' }
-        if ($recipientType -eq 'SharedMailbox') {
-            $matchedShared[[string]$mailbox.UserPrincipalName] = $true
-            if ($SkipSharedMailboxCheck) { continue }
+        if ($recipientType -in @('SharedMailbox','RoomMailbox','EquipmentMailbox')) {
+            $matchedResourceMailboxes[[string]$mailbox.UserPrincipalName] = $true
+            if ($recipientType -eq 'SharedMailbox' -and $SkipSharedMailboxCheck) { continue }
         }
         $data = Get-LicenseData -User $user -SkuById $skuById
         # Mailbox type takes priority over account sign-in state.
@@ -369,19 +394,19 @@ try {
         })
     }
     Write-Progress -Activity 'Auditing License Compliance' -Completed
-    if (-not $SkipSharedMailboxCheck) {
-        foreach ($mailbox in @($mailboxes | Where-Object { $_.RecipientTypeDetails -eq 'SharedMailbox' })) {
-            if (-not $matchedShared.ContainsKey([string]$mailbox.UserPrincipalName)) {
+    foreach ($mailbox in @($mailboxes | Where-Object { $_.RecipientTypeDetails -in @('SharedMailbox','RoomMailbox','EquipmentMailbox') })) {
+        if ($mailbox.RecipientTypeDetails -eq 'SharedMailbox' -and $SkipSharedMailboxCheck) { continue }
+        if (-not $matchedResourceMailboxes.ContainsKey([string]$mailbox.UserPrincipalName)) {
+                $unmatchedCategory = if ($mailbox.RecipientTypeDetails -eq 'SharedMailbox') { 'Shared Mailbox' } else { 'Resource Mailbox' }
                 $results.Add([PSCustomObject]@{
                     UserPrincipalName = $mailbox.UserPrincipalName; DisplayName = $mailbox.DisplayName
-                    UserType = 'Shared Mailbox'; HasMailbox = $true; MailboxSizeGB = $null; HasArchive = 'Unknown'
+                    UserType = $unmatchedCategory; HasMailbox = $true; MailboxSizeGB = $null; HasArchive = 'Unknown'
                     ArchiveSizeGB = $null; LitigationHold = $null; LicenseAssignment = 'Unknown'; Licenses = ''; AllLicenses = ''
                     Status = 'Review Required'; Issues = ''; Warnings = 'No matching Graph user; verify mailbox and license details.'
-                    AccountEnabled = $null; EmployeeType = ''; RecipientTypeDetails = 'SharedMailbox'; OtherHold = $null
+                    AccountEnabled = $null; EmployeeType = ''; RecipientTypeDetails = [string]$mailbox.RecipientTypeDetails; OtherHold = $null
                     SkuPartNumbers = ''; LicenseAssignmentSources = ''; LicenseAssignmentErrors = ''; DisabledServicePlans = ''
                     DataErrors = 'No matching Graph user.'
                 })
-            }
         }
     }
     if ($results.Count -eq 0) { Write-Warning 'No accounts matched the audit; no CSV was written.'; return }
